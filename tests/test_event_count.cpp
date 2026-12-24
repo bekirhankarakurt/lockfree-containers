@@ -123,19 +123,21 @@ TEST_CASE("event count: the largest timeout does not overflow") {
 TEST_CASE("event count: notify_all wakes every waiter and publishes plain data") {
     constexpr std::size_t kWaiters = 4;
     EventCount event;
-    std::atomic<bool> flag{false};
-    int payload = 0;  // deliberately not atomic: TSan checks the ordering
+    // Not atomic, and no flag guards it: only the event count orders the write
+    // before the reads, so TSan reports a race if its orderings are too weak.
+    int payload = 0;
     std::vector<std::thread> threads;
     threads.reserve(kWaiters);
     for (std::size_t i = 0; i < kWaiters; ++i) {
         threads.emplace_back([&] {
-            event.await([&] { return flag.load(std::memory_order_acquire); });
+            // Calls 1 and 2 run before sleeping; call 3 needs a new epoch.
+            int calls = 0;
+            event.await([&] { return ++calls == 3; });
             CHECK(payload == 42);
         });
     }
     yield_until_waiting(event, kWaiters);
     payload = 42;
-    flag.store(true, std::memory_order_release);
     event.notify_all();
     for (auto& thread : threads) {
         thread.join();
