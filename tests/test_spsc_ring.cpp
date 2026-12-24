@@ -22,24 +22,16 @@ namespace {
 
 constexpr int kPoison = -1;
 
-/// Construction from kPoison throws after the live count was incremented.
-struct ThrowingTracked : Tracked {
-    explicit ThrowingTracked(int v) : Tracked(v) {
-        if (v == kPoison) {
-            throw std::runtime_error("poisoned element");
-        }
-    }
+/// Parses its value in the constructor body, so malformed text throws
+/// std::invalid_argument after the live count was incremented.
+struct ParsedTracked : Tracked {
+    explicit ParsedTracked(const std::string& text) { value = std::stoi(text); }
 };
 
-/// Assignment from a kPoison element throws while `armed`.
+/// Assignment from a kPoison element throws.
 struct ThrowingSink {
-    static bool& armed() {
-        static bool value = true;
-        return value;
-    }
-
     ThrowingSink& operator=(const Tracked& source) {
-        if (armed() && source.value == kPoison) {
+        if (source.value == kPoison) {
             throw std::runtime_error("poisoned element");
         }
         value = source.value;
@@ -210,30 +202,30 @@ TEST_CASE("spsc: batch operations support move-only types") {
 
 TEST_CASE("spsc: batch noexcept follows the element and iterator") {
     using IntRing = SpscRing<int>;
-    using ThrowingRing = SpscRing<ThrowingTracked>;
+    using ThrowingRing = SpscRing<ParsedTracked>;
     static_assert(noexcept(std::declval<IntRing&>().try_push_n(std::declval<const int*>(), 1)));
     static_assert(noexcept(std::declval<IntRing&>().try_pop_n(std::declval<int*>(), 1)));
-    static_assert(!noexcept(std::declval<ThrowingRing&>().try_push_n(std::declval<const int*>(), 1)));
+    static_assert(!noexcept(std::declval<ThrowingRing&>().try_push_n(std::declval<const std::string*>(), 1)));
     static_assert(!noexcept(std::declval<ThrowingRing&>().try_pop_n(std::declval<ThrowingSink*>(), 1)));
 }
 
 TEST_CASE("spsc: batch push keeps the prefix when construction throws") {
     {
-        SpscRing<ThrowingTracked> ring(4);
+        SpscRing<ParsedTracked> ring(4);
         // Offset the indices so the failing batch also wraps around.
-        CHECK(ring.try_emplace(0));
-        CHECK(ring.try_emplace(0));
+        CHECK(ring.try_emplace("0"));
+        CHECK(ring.try_emplace("0"));
         CHECK(ring.try_pop().has_value());
         CHECK(ring.try_pop().has_value());
 
-        const std::vector<int> in{1, 2, 3, kPoison};
-        CHECK_THROWS_AS((void)ring.try_push_n(in.begin(), in.size()), std::runtime_error);
+        const std::vector<std::string> in{"1", "2", "3", "bad"};
+        CHECK_THROWS_AS((void)ring.try_push_n(in.begin(), in.size()), std::invalid_argument);
         CHECK(ring.size_approx() == 3);
         CHECK(Tracked::live().load() == 3);
 
         // The failed slot is still usable.
-        CHECK(ring.try_emplace(4));
-        CHECK(!ring.try_emplace(5));
+        CHECK(ring.try_emplace("4"));
+        CHECK(!ring.try_emplace("5"));
         for (int i = 1; i <= 4; ++i) {
             const auto value = ring.try_pop();
             REQUIRE(value.has_value());
@@ -241,12 +233,12 @@ TEST_CASE("spsc: batch push keeps the prefix when construction throws") {
         }
 
         // Failure on the very first element publishes nothing.
-        const std::vector<int> bad{kPoison, 1};
-        CHECK_THROWS_AS((void)ring.try_push_n(bad.begin(), bad.size()), std::runtime_error);
+        const std::vector<std::string> bad{"bad", "1"};
+        CHECK_THROWS_AS((void)ring.try_push_n(bad.begin(), bad.size()), std::invalid_argument);
         CHECK(ring.empty_approx());
 
         // Leave a partially pushed batch for the destructor.
-        CHECK_THROWS_AS((void)ring.try_push_n(in.begin(), in.size()), std::runtime_error);
+        CHECK_THROWS_AS((void)ring.try_push_n(in.begin(), in.size()), std::invalid_argument);
     }
     CHECK(Tracked::live().load() == 0);
 }
@@ -260,18 +252,18 @@ TEST_CASE("spsc: batch pop keeps the failing element when assignment throws") {
         CHECK(ring.try_emplace(4));
 
         std::vector<ThrowingSink> out(4);
-        ThrowingSink::armed() = true;
         CHECK_THROWS_AS((void)ring.try_pop_n(out.begin(), out.size()), std::runtime_error);
         CHECK(out[0].value == 1);
         CHECK(out[1].value == 2);
         CHECK(ring.size_approx() == 2);
         CHECK(Tracked::live().load() == 2);
 
-        ThrowingSink::armed() = false;
-        CHECK(ring.try_pop_n(out.begin(), out.size()) == 2);
-        CHECK(out[0].value == kPoison);
-        CHECK(out[1].value == 4);
-        CHECK(Tracked::live().load() == 0);
+        // A sink that accepts every value can still drain the rest in order.
+        std::vector<Tracked> rest(2);
+        CHECK(ring.try_pop_n(rest.begin(), 4) == 2);
+        CHECK(rest[0].value == kPoison);
+        CHECK(rest[1].value == 4);
+        CHECK(Tracked::live().load() == 2);  // only `rest` itself
     }
     CHECK(Tracked::live().load() == 0);
 }
