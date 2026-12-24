@@ -99,6 +99,8 @@ All containers live in namespace `lfc`, are non-copyable and non-movable (they o
 | `Seqlock<T>` | `lfc/seqlock.hpp` | 1 writer, N readers | writer wait-free, readers lock-free | `store`, `load`, `try_load -> optional`, `version` |
 | `TripleBuffer<T>` | `lfc/triple_buffer.hpp` | 1 writer, 1 reader | wait-free | `write`, `write_buffer` + `publish`, `update`, `read`, `read_buffer`, `has_fresh` |
 
+`EventCount` (`lfc/event_count.hpp`) is not a container; it adds optional sleeping to any of them, see [Blocking waits](#blocking-waits-eventcount).
+
 Type requirements: all `T` must be nothrow-destructible; `MpmcQueue` and `LockFreeStack` also need nothrow move (a throwing move after a slot is claimed would wedge the slot); `Seqlock` needs a trivially copyable `T`. A rejected `try_push(T&&)` never consumes its argument. Full docs: [API reference](https://bekirhankarakurt.github.io/lockfree-containers/api/).
 
 ### Batch operations (`SpscRing`)
@@ -119,6 +121,41 @@ const std::size_t received = ring.try_pop_n(batch.begin(), 64);
 ```
 
 If an element operation throws mid-batch, the result is the same as for a loop of single operations: elements already transferred stay transferred, the failing element is not pushed (or stays at the front of the ring), and the exception propagates without leaks or double destruction. After a throwing `try_push_n`, the count is not returned; use a type with a nothrow copy or move if you need to know it.
+
+### Blocking waits (`EventCount`)
+
+The containers never block. When a thread should sleep instead of spin, pair the container with an `lfc::EventCount`: the waiter passes a predicate, the other side calls `notify_all()` after its operation succeeded.
+
+```cpp
+lfc::MpmcQueue<Job> jobs(1024);
+lfc::EventCount not_empty;
+std::atomic<bool> closed{false};
+
+void submit(Job j) {
+    if (jobs.try_push(std::move(j))) { not_empty.notify_all(); }
+}
+void close() {                                              // call after the last submit
+    closed.store(true, std::memory_order_release);
+    not_empty.notify_all();
+}
+void worker() {
+    for (;;) {
+        std::optional<Job> job;
+        not_empty.await([&] {
+            const bool stop = closed.load(std::memory_order_acquire);  // before try_pop
+            job = jobs.try_pop();
+            return job.has_value() || stop;
+        });
+        if (!job) { return; }                               // closed and drained
+        (*job)();
+    }
+}
+```
+
+- `await(ready)` returns once `ready()` is true; `await_for(timeout, ready)` returns `false` if it is still false after the timeout.
+- `notify_all()` is one atomic RMW while nobody waits. With a registered waiter it also takes a mutex and signals a `std::condition_variable`, so it is not wait-free then.
+- There is no `notify_one`: `MpmcQueue::try_pop` can fail while an earlier producer is unfinished, and a single wake-up spent on that failure would strand an element.
+- The `EventCount` must outlive every `notify_all()` call, including one still running when the waiter returns.
 
 ### Recipes
 
@@ -222,7 +259,7 @@ A complete multi-threaded version of these patterns is in [`examples/sensor_pipe
 | Node pool instead of hazard pointers/epochs | Reclamation is trivially safe | Stack is bounded |
 | Exponential backoff after failed CAS | ~2× (MPMC) to ~7× (stack) higher throughput under contention in `lfc_bench` | Slightly higher latency for the loser of a race |
 | Seqlock payload as `atomic<uint64_t>` words | No data race in the C++ model; TSan-clean | `T` must be trivially copyable |
-| `try_*` only, no blocking waits | Caller chooses spin, yield, sleep or drop | No built-in futex/condition-variable waiting |
+| Containers are `try_*` only; sleeping is a separate `EventCount` | Caller chooses spin, yield, sleep or drop; no cost when unused | Each notification adds an atomic RMW, and wakes all waiters |
 
 ## Memory ordering
 
@@ -246,6 +283,10 @@ Every atomic access uses the weakest order that is still correct; the "pairs wit
 | Seqlock | reader `seq` re-check | relaxed | — | ordered after the acquire payload loads |
 | TripleBuffer | `publish()` exchange | acq_rel | `update()` exchange | release publishes the back buffer; acquire ensures the reader finished with the buffer handed back |
 | TripleBuffer | "fresh" peek | relaxed | — | hint only; the exchange provides ordering |
+| EventCount | `notify_all()` RMW on `{epoch, waiters}` | release | waiter's registration RMW and epoch load | whichever RMW is second reads the first: the notifier sees the waiter, or the waiter sees the new state |
+| EventCount | waiter registration RMW | acquire | `notify_all()` RMW | the predicate re-check sees everything written before an earlier notification |
+| EventCount | epoch load before/after sleeping | acquire | `notify_all()` RMW | the next predicate call sees the change behind the new epoch |
+| EventCount | waiter deregistration RMW | relaxed | — | publishes nothing; a stale count only causes a superfluous signal |
 
 Note on Vyukov's queue: a failed `try_pop` means "the cell at the head is not ready", which can happen while a *later* producer has already finished. Successful operations are linearizable (verified by the test suite); treat a failed `try_pop`/`try_push` as "retry later", not as a proof of emptiness/fullness.
 
@@ -300,6 +341,7 @@ cmake -S . -B build-asan -DLFC_SANITIZER=address && cmake --build build-asan -j 
 | Suite | What it checks |
 |---|---|
 | `spsc_ring`, `mpmc_queue`, `lockfree_stack`, `seqlock`, `triple_buffer` | Capacity rules, FIFO/LIFO order, full/empty, wrap-around, move-only types, exception safety, element lifetime (live-instance counting), multi-threaded stress with exactly-once delivery and per-producer ordering |
+| `event_count` | Notification inside the re-check/sleep window, timeouts (zero, negative, maximum, under constant notification), throwing predicates, waking all waiters, blocking SPSC and MPMC transfers |
 | `linearizability` | Thousands of random 3-thread histories recorded with a logical clock and checked against a sequential model (Wing & Gong search with memoization), plus a negative test proving the checker rejects bad histories |
 | `benchmark_smoke`, `example_sensor_pipeline` | The benchmark and example run end-to-end |
 
@@ -336,6 +378,7 @@ lockfree-containers/
 │   ├── lockfree_stack.hpp  #   tagged-index Treiber stack + node pool
 │   ├── seqlock.hpp         #   single-writer seqlock
 │   ├── triple_buffer.hpp   #   wait-free latest-value buffer
+│   ├── event_count.hpp     #   optional blocking waits for any container
 │   ├── version.hpp         #   version constants
 │   └── lfc.hpp             #   umbrella header
 ├── tests/                  # dependency-free test harness, stress + linearizability tests
@@ -354,7 +397,8 @@ lockfree-containers/
 - [x] Stress, sanitizer and linearizability testing
 - [x] Benchmark harness with mutex baselines
 - [x] CMake package config, tagged releases, API docs and coverage on Pages
-- [ ] Optional blocking wait strategies (C++20 `atomic::wait` / futex)
+- [x] Optional blocking waits (`EventCount`, portable C++17)
+- [ ] Futex / C++20 `atomic::wait` backend for `EventCount`
 - [x] Batch `try_push_n` / `try_pop_n` for the SPSC ring
 - [ ] AArch64 and MSVC jobs in CI
 - [ ] Unbounded MPMC queue with hazard-pointer reclamation

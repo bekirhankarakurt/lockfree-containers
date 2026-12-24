@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `SpscRing::try_push_n` and `SpscRing::try_pop_n` - batch operations with
   partial success and one release store per batch.
+- `lfc::EventCount` - optional blocking waits (`await`, `await_for`,
+  `notify_all`) for any container, without a lock on the non-waiting path.
 - `batch` section in `lfc_bench` for `SpscRing` batch throughput.
 
 ## [1.0.0] - 2026-11-04
