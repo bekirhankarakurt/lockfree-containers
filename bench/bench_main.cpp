@@ -48,8 +48,10 @@ void do_not_optimize(const T& value) {
 #if defined(__GNUC__)
     asm volatile("" : : "r,m"(value) : "memory");
 #else
-    static volatile const T* sink = nullptr;
-    sink = &value;
+    // The sink is local: benchmark threads call this concurrently.
+    const volatile T* const volatile sink = &value;
+    static_cast<void>(*sink);
+    std::atomic_signal_fence(std::memory_order_seq_cst);
 #endif
 }
 
@@ -360,6 +362,8 @@ void print_header(const Options& opt) {
     std::printf("Compiler : clang %s\n", __clang_version__);
 #elif defined(__GNUC__)
     std::printf("Compiler : gcc %s\n", __VERSION__);
+#elif defined(_MSC_FULL_VER)
+    std::printf("Compiler : msvc %d\n", _MSC_FULL_VER);
 #endif
     std::printf("Settings : %llu ops/run, best of %d, %llu latency samples\n\n",
                 static_cast<unsigned long long>(opt.ops), opt.repeats,
