@@ -104,7 +104,8 @@ public:
     /// @return Number of elements pushed; less than @p count if the ring filled up.
     template <typename ForwardIt>
     [[nodiscard]] std::size_t try_push_n(ForwardIt first, std::size_t count) noexcept(
-        std::is_nothrow_constructible_v<T, decltype(*first)> && noexcept(*first) && noexcept(++first)) {
+        std::is_nothrow_constructible_v<T, decltype(*first)> && noexcept(*first) &&
+        noexcept(++std::declval<ForwardIt&>())) {
         static_assert(std::is_base_of_v<std::forward_iterator_tag,
                                         typename std::iterator_traits<ForwardIt>::iterator_category>,
                       "try_push_n needs a forward iterator to make partial pushes resumable");
@@ -161,7 +162,7 @@ public:
     /// @return Number of elements popped; less than @p max_count if the ring ran empty.
     template <typename OutputIt>
     [[nodiscard]] std::size_t try_pop_n(OutputIt out, std::size_t max_count) noexcept(
-        noexcept(*out = std::declval<T&&>()) && noexcept(++out)) {
+        noexcept(*out = std::declval<T&&>()) && noexcept(++std::declval<OutputIt&>())) {
         BatchCommit batch(consumer_.index);
         std::size_t available = consumer_.cached_other - batch.next();
         if (available < max_count) {
