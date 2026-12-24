@@ -5,6 +5,7 @@
 
 #include <atomic>
 #include <cstddef>
+#include <iterator>
 #include <vector>
 #include <new>
 #include <optional>
@@ -19,7 +20,8 @@ namespace lfc {
 /// Bounded FIFO for exactly one producer thread and one consumer thread.
 ///
 /// Both `try_push` and `try_pop` are wait-free: each completes in a bounded
-/// number of steps with no CAS loops. The capacity is rounded up to a power of
+/// number of steps with no CAS loops. The batch forms `try_push_n` and
+/// `try_pop_n` are bounded by the requested count. The capacity is rounded up to a power of
 /// two so that index wrap-around is a mask instead of a division.
 ///
 /// Each side keeps a private cached copy of the other side's index, so the
@@ -86,6 +88,43 @@ public:
         return try_emplace(std::move(value));
     }
 
+    /// Constructs up to @p count elements from the range starting at @p first
+    /// and publishes them with a single release store. Producer thread only.
+    ///
+    /// Pushes as many elements as fit, in order; only that many source elements
+    /// are read. Wrap `first` in `std::make_move_iterator` to move instead of
+    /// copy, which also supports move-only types.
+    ///
+    /// If constructing an element throws, the elements before it stay in the
+    /// ring and are published, and the exception propagates: the same outcome as
+    /// calling `try_push` in a loop. Nothing is leaked or destroyed twice.
+    ///
+    /// @tparam ForwardIt Multi-pass iterator, so the caller can resume after a
+    ///         partial push from `std::next(first, returned)`.
+    /// @return Number of elements pushed; less than @p count if the ring filled up.
+    template <typename ForwardIt>
+    [[nodiscard]] std::size_t try_push_n(ForwardIt first, std::size_t count) noexcept(
+        std::is_nothrow_constructible_v<T, decltype(*first)> && noexcept(*first) && noexcept(++first)) {
+        static_assert(std::is_base_of_v<std::forward_iterator_tag,
+                                        typename std::iterator_traits<ForwardIt>::iterator_category>,
+                      "try_push_n needs a forward iterator to make partial pushes resumable");
+        BatchCommit batch(producer_.index);
+        std::size_t free_slots = capacity_ - (batch.next() - producer_.cached_other);
+        if (free_slots < count) {
+            // acquire: pairs with the consumer's release store of its index, so
+            // every slot counted as free has already been destroyed.
+            producer_.cached_other = consumer_.index.load(std::memory_order_acquire);
+            free_slots = capacity_ - (batch.next() - producer_.cached_other);
+        }
+        const std::size_t pushed = count < free_slots ? count : free_slots;
+        for (std::size_t i = 0; i < pushed; ++i) {
+            ::new (slots_[batch.next() & mask_].raw()) T(*first);
+            batch.advance();
+            ++first;
+        }
+        return pushed;  // ~BatchCommit publishes the batch
+    }
+
     /// Moves the oldest element into @p out. Consumer thread only.
     /// @return false if the ring is empty.
     [[nodiscard]] bool try_pop(T& out) noexcept(std::is_nothrow_move_assignable_v<T>) {
@@ -107,6 +146,39 @@ public:
         std::optional<T> result{std::move(*element)};
         pop_front();
         return result;
+    }
+
+    /// Moves up to @p max_count of the oldest elements to @p out, in FIFO order,
+    /// and frees their slots with a single release store. Consumer thread only.
+    ///
+    /// If writing an element to @p out throws, the elements before it have been
+    /// popped, that element stays at the front of the ring (in whatever state
+    /// the failed move left it), and the exception propagates: the same outcome
+    /// as calling `try_pop(T&)` in a loop.
+    ///
+    /// @tparam OutputIt Output iterator accepting `T&&`, e.g. a container
+    ///         iterator or `std::back_inserter`.
+    /// @return Number of elements popped; less than @p max_count if the ring ran empty.
+    template <typename OutputIt>
+    [[nodiscard]] std::size_t try_pop_n(OutputIt out, std::size_t max_count) noexcept(
+        noexcept(*out = std::declval<T&&>()) && noexcept(++out)) {
+        BatchCommit batch(consumer_.index);
+        std::size_t available = consumer_.cached_other - batch.next();
+        if (available < max_count) {
+            // acquire: pairs with the producer's release store, so every element
+            // counted as available is fully visible.
+            consumer_.cached_other = producer_.index.load(std::memory_order_acquire);
+            available = consumer_.cached_other - batch.next();
+        }
+        const std::size_t popped = max_count < available ? max_count : available;
+        for (std::size_t i = 0; i < popped; ++i) {
+            T* const element = slots_[batch.next() & mask_].ptr();
+            *out = std::move(*element);
+            element->~T();
+            batch.advance();
+            ++out;
+        }
+        return popped;  // ~BatchCommit hands the slots back
     }
 
     /// Returns a pointer to the oldest element, or nullptr if empty.
@@ -158,6 +230,36 @@ private:
     struct alignas(kCacheLineSize) Side {
         std::atomic<std::size_t> index{0};
         std::size_t cached_other{0};
+    };
+
+    /// Tracks how far a batch has progressed and stores the index once on scope
+    /// exit. Doing it in the destructor keeps the index in step with element
+    /// lifetimes when a user-supplied operation throws mid-batch.
+    class BatchCommit {
+    public:
+        explicit BatchCommit(std::atomic<std::size_t>& index) noexcept
+            : index_(index), start_(index.load(std::memory_order_relaxed)), next_(start_) {}
+
+        BatchCommit(const BatchCommit&) = delete;
+        BatchCommit& operator=(const BatchCommit&) = delete;
+        BatchCommit(BatchCommit&&) = delete;
+        BatchCommit& operator=(BatchCommit&&) = delete;
+
+        ~BatchCommit() {
+            if (next_ != start_) {
+                // release: publishes every slot touched by the batch; pairs with
+                // the opposite side's acquire load of this index.
+                index_.store(next_, std::memory_order_release);
+            }
+        }
+
+        [[nodiscard]] std::size_t next() const noexcept { return next_; }
+        void advance() noexcept { ++next_; }
+
+    private:
+        std::atomic<std::size_t>& index_;
+        const std::size_t start_;
+        std::size_t next_;
     };
 
     const std::size_t capacity_;
