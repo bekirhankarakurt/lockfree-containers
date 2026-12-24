@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <numeric>
 #include <string>
 #include <thread>
 #include <utility>
@@ -113,6 +114,47 @@ template <typename Queue>
         t.join();
     }
     return static_cast<double>(total) / seconds_since(start) / 1e6;
+}
+
+/// One producer and one consumer move `ops` items through an SpscRing using
+/// batches of up to @p batch_size. Returns millions of items per second.
+[[nodiscard]] double spsc_batch_throughput(std::size_t batch_size, std::uint64_t ops) {
+    lfc::SpscRing<std::uint64_t> ring(1024);
+    Gate gate;
+    std::atomic<bool> ready{false};
+    std::thread producer([&] {
+        std::vector<std::uint64_t> batch(batch_size);
+        std::iota(batch.begin(), batch.end(), std::uint64_t{0});
+        ready.store(true);
+        gate.wait();
+        std::uint64_t sent = 0;
+        while (sent < ops) {
+            const auto wanted = static_cast<std::size_t>(std::min<std::uint64_t>(batch_size, ops - sent));
+            const std::size_t pushed = ring.try_push_n(batch.cbegin(), wanted);
+            if (pushed == 0) {
+                std::this_thread::yield();
+            }
+            sent += pushed;
+        }
+    });
+    std::vector<std::uint64_t> out(batch_size);
+    while (!ready.load()) {
+        std::this_thread::yield();
+    }
+    const auto start = Clock::now();
+    gate.open();
+    std::uint64_t received = 0;
+    while (received < ops) {
+        const std::size_t popped = ring.try_pop_n(out.begin(), batch_size);
+        if (popped == 0) {
+            std::this_thread::yield();
+        }
+        do_not_optimize(out.data());
+        received += popped;
+    }
+    const double seconds = seconds_since(start);
+    producer.join();
+    return static_cast<double>(ops) / seconds / 1e6;
 }
 
 /// Each thread performs push+pop pairs. Returns millions of pairs per second.
@@ -352,6 +394,16 @@ void run_queue_section(const Options& opt) {
     std::printf("\n");
 }
 
+void run_batch_section(const Options& opt) {
+    std::printf("## SpscRing batch throughput, 1 x 1 (M items/s, higher is better)\n\n");
+    const Table table({"Batch size", "try_push_n / try_pop_n"});
+    for (const std::size_t batch : {std::size_t{1}, std::size_t{8}, std::size_t{64}, std::size_t{256}}) {
+        const double rate = best_of(opt.repeats, [&] { return spsc_batch_throughput(batch, opt.ops); });
+        table.print_row({std::to_string(batch), fmt(rate, 1)});
+    }
+    std::printf("\n");
+}
+
 void run_stack_section(const Options& opt) {
     using Stack = lfc::LockFreeStack<std::uint64_t>;
     using Mutex = lfc_bench::MutexStack<std::uint64_t>;
@@ -412,7 +464,7 @@ void print_usage() {
         "  --quick        small run for smoke tests / CI (~1-2 s)\n"
         "  --ops N        items per throughput run (default 4000000)\n"
         "  --repeats N    runs per data point, best is reported (default 3)\n"
-        "  --section NAME one of: queue, stack, latency, register (default: all)\n");
+        "  --section NAME one of: queue, batch, stack, latency, register (default: all)\n");
 }
 
 [[nodiscard]] bool parse_u64(const char* text, std::uint64_t& out) {
@@ -455,7 +507,8 @@ int main(int argc, char** argv) {
         }
     }
     const bool all = section == "all";
-    if (!all && section != "queue" && section != "stack" && section != "latency" && section != "register") {
+    if (!all && section != "queue" && section != "batch" && section != "stack" && section != "latency" &&
+        section != "register") {
         print_usage();
         return EXIT_FAILURE;
     }
@@ -463,6 +516,9 @@ int main(int argc, char** argv) {
     print_header(opt);
     if (all || section == "queue") {
         run_queue_section(opt);
+    }
+    if (all || section == "batch") {
+        run_batch_section(opt);
     }
     if (all || section == "stack") {
         run_stack_section(opt);
