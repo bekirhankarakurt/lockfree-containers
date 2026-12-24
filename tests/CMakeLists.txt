@@ -4,6 +4,7 @@ set(LFC_TESTS
     lockfree_stack
     seqlock
     triple_buffer
+    event_count
     linearizability)
 
 foreach(name IN LISTS LFC_TESTS)
