@@ -8,7 +8,7 @@
 [![Release](https://img.shields.io/github/v/release/bekirhankarakurt/lockfree-containers)](https://github.com/bekirhankarakurt/lockfree-containers/releases/latest)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![C++17](https://img.shields.io/badge/C%2B%2B-17-00599C.svg?logo=cplusplus)](https://en.cppreference.com/w/cpp/17)
-[![Platform](https://img.shields.io/badge/platform-linux%20x86--64-lightgrey.svg)](#requirements)
+[![Platform](https://img.shields.io/badge/platform-linux%20x86--64%20%7C%20linux%20arm64%20%7C%20windows%20x64-lightgrey.svg)](#requirements)
 
 📖 **[Documentation](https://bekirhankarakurt.github.io/lockfree-containers/)** — [API reference](https://bekirhankarakurt.github.io/lockfree-containers/api/) · [Coverage report](https://bekirhankarakurt.github.io/lockfree-containers/coverage/)
 
@@ -70,7 +70,7 @@ if (auto v = ring.try_pop()) { /* use *v */ }
 |---|---|
 | C++ standard | C++17 |
 | CMake | ≥ 3.16 |
-| Compilers tested in CI | GCC 13.3, Clang 18.1 (Ubuntu 24.04, x86-64) |
+| Compilers tested in CI | GCC 13.3, Clang 18.1 (Ubuntu 24.04, x86-64 and AArch64); MSVC 19.52 (Windows, x64) |
 | Dependencies | none (tests and benchmarks are self-contained) |
 | Atomics | 64-bit lock-free CAS (`LockFreeStack::is_always_lock_free()`) |
 
@@ -345,7 +345,15 @@ cmake -S . -B build-asan -DLFC_SANITIZER=address && cmake --build build-asan -j 
 | `linearizability` | Thousands of random 3-thread histories recorded with a logical clock and checked against a sequential model (Wing & Gong search with memoization), plus a negative test proving the checker rejects bad histories |
 | `benchmark_smoke`, `example_sensor_pipeline` | The benchmark and example run end-to-end |
 
-CI runs GCC and Clang (Debug + Release, `-Werror`), ASan+UBSan and TSan (each test repeated 3×), clang-tidy, cppcheck, CodeQL, an install + `find_package` consumer build, and publishes [coverage](https://bekirhankarakurt.github.io/lockfree-containers/coverage/).
+CI runs GCC and Clang on x86-64 and natively on AArch64 (each AArch64 test repeated 3×), and MSVC on x64, all in Debug + Release with warnings as errors. It also runs ASan+UBSan and TSan on x86-64 (each test repeated 3×), clang-tidy, cppcheck, CodeQL, an install + `find_package` consumer build, and publishes [coverage](https://bekirhankarakurt.github.io/lockfree-containers/coverage/). Passing on AArch64 is evidence, not proof, that the memory orders suffice; [Memory ordering](#memory-ordering) has the reasoning. The sanitizers do not run on AArch64 or Windows, and MSVC on ARM64 is untested.
+
+With Visual Studio generators, choose the configuration at build and test time:
+
+```powershell
+cmake -S . -B build -A x64
+cmake --build build --config Release
+ctest --test-dir build -C Release --output-on-failure
+```
 
 ## Troubleshooting / FAQ
 
@@ -400,7 +408,7 @@ lockfree-containers/
 - [x] Optional blocking waits (`EventCount`, portable C++17)
 - [ ] Futex / C++20 `atomic::wait` backend for `EventCount`
 - [x] Batch `try_push_n` / `try_pop_n` for the SPSC ring
-- [ ] AArch64 and MSVC jobs in CI
+- [x] AArch64 and MSVC jobs in CI
 - [ ] Unbounded MPMC queue with hazard-pointer reclamation
 
 ## License

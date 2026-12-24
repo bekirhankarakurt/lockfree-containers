@@ -14,6 +14,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `lfc::EventCount` - optional blocking waits (`await`, `await_for`,
   `notify_all`) for any container, without a lock on the non-waiting path.
 - `batch` section in `lfc_bench` for `SpscRing` batch throughput.
+- CI: native AArch64 Linux (GCC, Clang) and Windows x64 (MSVC) jobs that build
+  and run the full test suite in Debug and Release.
+
+### Fixed
+
+- MSVC `/W4` warning C4324 (intentional cache-line padding) from the container
+  headers, which broke `/WX` builds.
+- Data race in the `lfc_bench` optimizer barrier on compilers without GNU inline
+  assembly, such as MSVC. The benchmark header now also prints the MSVC version.
 
 ## [1.0.0] - 2026-11-04
 
