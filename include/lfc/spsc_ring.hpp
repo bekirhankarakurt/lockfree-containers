@@ -15,6 +15,11 @@
 
 #include "lfc/config.hpp"
 
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4324)  // padding from alignas is intentional
+#endif
+
 namespace lfc {
 
 /// Bounded FIFO for exactly one producer thread and one consumer thread.
@@ -271,3 +276,7 @@ private:
 };
 
 }  // namespace lfc
+
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif

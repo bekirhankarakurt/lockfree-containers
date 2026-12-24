@@ -13,6 +13,11 @@
 
 #include "lfc/config.hpp"
 
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4324)  // padding from alignas is intentional
+#endif
+
 namespace lfc {
 
 /// Publishes a trivially copyable value from one writer to any number of
@@ -119,3 +124,7 @@ private:
 };
 
 }  // namespace lfc
+
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif

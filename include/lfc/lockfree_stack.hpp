@@ -16,6 +16,11 @@
 
 #include "lfc/config.hpp"
 
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4324)  // padding from alignas is intentional
+#endif
+
 namespace lfc {
 
 /// Bounded Treiber stack backed by a pre-allocated node pool.
@@ -232,3 +237,7 @@ private:
 };
 
 }  // namespace lfc
+
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
