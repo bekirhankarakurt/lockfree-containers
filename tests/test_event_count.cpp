@@ -152,8 +152,9 @@ TEST_CASE("event count: blocking SPSC transfer keeps order without lost wake-ups
     std::thread consumer([&] {
         for (std::size_t expected = 0; expected < count; ++expected) {
             std::size_t value = 0;
-            if (!not_empty.await_for(kLostWakeup, [&] { return ring.try_pop(value); })) {
-                CHECK(!"consumer missed a wake-up");
+            const bool woken = not_empty.await_for(kLostWakeup, [&] { return ring.try_pop(value); });
+            CHECK(woken);
+            if (!woken) {
                 return;
             }
             not_full.notify_all();
@@ -163,8 +164,9 @@ TEST_CASE("event count: blocking SPSC transfer keeps order without lost wake-ups
         }
     });
     for (std::size_t i = 0; i < count; ++i) {
-        if (!not_full.await_for(kLostWakeup, [&] { return ring.try_push(i); })) {
-            CHECK(!"producer missed a wake-up");
+        const bool woken = not_full.await_for(kLostWakeup, [&] { return ring.try_push(i); });
+        CHECK(woken);
+        if (!woken) {
             break;
         }
         not_empty.notify_all();
@@ -190,8 +192,9 @@ TEST_CASE("event count: blocking MPMC transfer is exactly-once and shuts down") 
         producers.emplace_back([&, p] {
             for (std::size_t i = 0; i < per_producer; ++i) {
                 const std::size_t value = p * per_producer + i;
-                if (!not_full.await_for(kLostWakeup, [&] { return queue.try_push(value); })) {
-                    CHECK(!"producer missed a wake-up");
+                const bool woken = not_full.await_for(kLostWakeup, [&] { return queue.try_push(value); });
+                CHECK(woken);
+                if (!woken) {
                     return;
                 }
                 not_empty.notify_all();
