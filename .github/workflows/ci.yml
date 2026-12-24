@@ -40,6 +40,47 @@ jobs:
         if: matrix.build_type == 'Release'
         run: ./build/bench/lfc_bench --quick
 
+  arm64:
+    name: arm64 / ${{ matrix.compiler.name }} / ${{ matrix.build_type }}
+    runs-on: ubuntu-24.04-arm
+    strategy:
+      fail-fast: false
+      matrix:
+        compiler:
+          - { name: gcc, cxx: g++ }
+          - { name: clang, cxx: clang++ }
+        build_type: [Debug, Release]
+    steps:
+      - uses: actions/checkout@v7
+      - name: Show architecture
+        run: test "$(uname -m)" = aarch64 && lscpu
+      - name: Configure
+        run: >
+          cmake -S . -B build
+          -DCMAKE_CXX_COMPILER=${{ matrix.compiler.cxx }}
+          -DCMAKE_BUILD_TYPE=${{ matrix.build_type }}
+          -DLFC_WARNINGS_AS_ERRORS=ON
+      - name: Build
+        run: cmake --build build -j "$(nproc)"
+      - name: Test (repeated to exercise the weaker memory model)
+        run: ctest --test-dir build --output-on-failure --repeat until-fail:3
+
+  msvc:
+    name: msvc / ${{ matrix.build_type }}
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        build_type: [Debug, Release]
+    steps:
+      - uses: actions/checkout@v7
+      - name: Configure
+        run: cmake -S . -B build -A x64 -DLFC_WARNINGS_AS_ERRORS=ON
+      - name: Build
+        run: cmake --build build --config ${{ matrix.build_type }} --parallel
+      - name: Test
+        run: ctest --test-dir build -C ${{ matrix.build_type }} --output-on-failure
+
   sanitizers:
     name: ${{ matrix.sanitizer }} sanitizer
     runs-on: ubuntu-24.04
