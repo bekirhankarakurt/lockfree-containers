@@ -52,9 +52,20 @@ TEST_CASE("stack: move-only and destructor cleanup") {
 
 namespace {
 
+/// Copy construction throws while `armed()` is set. The runtime switch keeps the
+/// code after the construction reachable, so MSVC does not report C4702.
 struct ThrowsOnCopy {
+    static std::atomic<bool>& armed() {
+        static std::atomic<bool> flag{true};
+        return flag;
+    }
+
     ThrowsOnCopy() = default;
-    ThrowsOnCopy(const ThrowsOnCopy& /*other*/) { throw std::runtime_error("copy"); }
+    ThrowsOnCopy(const ThrowsOnCopy& /*other*/) {
+        if (armed().load(std::memory_order_relaxed)) {
+            throw std::runtime_error("copy");
+        }
+    }
     ThrowsOnCopy(ThrowsOnCopy&&) noexcept = default;
     ThrowsOnCopy& operator=(const ThrowsOnCopy&) = default;
     ThrowsOnCopy& operator=(ThrowsOnCopy&&) noexcept = default;
@@ -67,7 +78,11 @@ TEST_CASE("stack: throwing constructor returns node to the pool") {
     LockFreeStack<ThrowsOnCopy> stack(1);
     const ThrowsOnCopy source;
     CHECK_THROWS_AS((void)stack.try_push(source), std::runtime_error);
-    CHECK(stack.try_push(ThrowsOnCopy{}));  // node was recycled
+    ThrowsOnCopy::armed().store(false, std::memory_order_relaxed);
+    CHECK(stack.try_push(source));  // node was recycled
+    CHECK(!stack.try_push(source));
+    CHECK(stack.try_pop().has_value());
+    CHECK(stack.try_push(ThrowsOnCopy{}));
 }
 
 /// Hammers push/pop from many threads on a small pool so that nodes are
