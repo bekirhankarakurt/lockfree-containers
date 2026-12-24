@@ -93,13 +93,32 @@ All containers live in namespace `lfc`, are non-copyable and non-movable (they o
 
 | Container | Header | Threads | Progress | Main operations |
 |---|---|---|---|---|
-| `SpscRing<T>` | `lfc/spsc_ring.hpp` | 1 producer, 1 consumer | wait-free | `try_push`, `try_emplace`, `try_pop(T&)`, `try_pop() -> optional`, `front`, `pop_front`, `size_approx`, `capacity` |
+| `SpscRing<T>` | `lfc/spsc_ring.hpp` | 1 producer, 1 consumer | wait-free | `try_push`, `try_emplace`, `try_pop(T&)`, `try_pop() -> optional`, `try_push_n`, `try_pop_n`, `front`, `pop_front`, `size_approx`, `capacity` |
 | `MpmcQueue<T>` | `lfc/mpmc_queue.hpp` | any | lock-free | `try_push`, `try_emplace`, `try_pop(T&)`, `try_pop() -> optional`, `size_approx`, `capacity` |
 | `LockFreeStack<T>` | `lfc/lockfree_stack.hpp` | any | lock-free | `try_push`, `try_emplace`, `try_pop(T&)`, `try_pop() -> optional`, `empty_approx`, `capacity` |
 | `Seqlock<T>` | `lfc/seqlock.hpp` | 1 writer, N readers | writer wait-free, readers lock-free | `store`, `load`, `try_load -> optional`, `version` |
 | `TripleBuffer<T>` | `lfc/triple_buffer.hpp` | 1 writer, 1 reader | wait-free | `write`, `write_buffer` + `publish`, `update`, `read`, `read_buffer`, `has_fresh` |
 
 Type requirements: all `T` must be nothrow-destructible; `MpmcQueue` and `LockFreeStack` also need nothrow move (a throwing move after a slot is claimed would wedge the slot); `Seqlock` needs a trivially copyable `T`. A rejected `try_push(T&&)` never consumes its argument. Full docs: [API reference](https://bekirhankarakurt.github.io/lockfree-containers/api/).
+
+### Batch operations (`SpscRing`)
+
+`try_push_n(first, count)` and `try_pop_n(out, max_count)` move as many elements as currently possible, return that number, and touch the shared index once per batch instead of once per element.
+
+```cpp
+lfc::SpscRing<Packet> ring(1024);
+
+// Producer: resume from the first element that did not fit.
+std::size_t sent = ring.try_push_n(packets.begin(), packets.size());
+
+// Move instead of copy (works with move-only types; elements that do not fit are not consumed).
+sent = ring.try_push_n(std::make_move_iterator(packets.begin()), packets.size());
+
+// Consumer: drain up to 64 elements into any output iterator.
+const std::size_t received = ring.try_pop_n(batch.begin(), 64);
+```
+
+If an element operation throws mid-batch, the result is the same as for a loop of single operations: elements already transferred stay transferred, the failing element is not pushed (or stays at the front of the ring), and the exception propagates without leaks or double destruction. After a throwing `try_push_n`, the count is not returned; use a type with a nothrow copy or move if you need to know it.
 
 ### Recipes
 
@@ -213,6 +232,7 @@ Every atomic access uses the weakest order that is still correct; the "pairs wit
 |---|---|---|---|---|
 | SpscRing | producer stores `tail+1` | release | consumer's acquire load of `tail` | element construction happens-before the consumer reads it |
 | SpscRing | consumer stores `head+1` | release | producer's acquire load of `head` | consumer's read + destruction happen-before the slot is reused |
+| SpscRing | `try_push_n`/`try_pop_n` store `index+n` once | release | opposite side's acquire load | one store publishes (or frees) every slot of the batch |
 | SpscRing | own index load | relaxed | — | only the owning thread writes it |
 | MpmcQueue | CAS on `enqueue_pos`/`dequeue_pos` | relaxed | — | only arbitrates who owns `pos`; data visibility rides on `seq` |
 | MpmcQueue | producer stores `seq = pos+1` | release | consumer's acquire load of `seq` | publishes the element |
@@ -335,7 +355,7 @@ lockfree-containers/
 - [x] Benchmark harness with mutex baselines
 - [x] CMake package config, tagged releases, API docs and coverage on Pages
 - [ ] Optional blocking wait strategies (C++20 `atomic::wait` / futex)
-- [ ] Batch `try_push_n` / `try_pop_n` for the SPSC ring
+- [x] Batch `try_push_n` / `try_pop_n` for the SPSC ring
 - [ ] AArch64 and MSVC jobs in CI
 - [ ] Unbounded MPMC queue with hazard-pointer reclamation
 
