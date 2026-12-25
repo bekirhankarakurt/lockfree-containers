@@ -1,5 +1,6 @@
 set(LFC_TESTS
     spsc_ring
+    spsc_byte_ring
     mpmc_queue
     lockfree_stack
     seqlock

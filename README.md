@@ -1,6 +1,6 @@
 # lockfree-containers
 
-**Header-only C++17 lock-free containers for real-time systems: SPSC ring, MPMC queue, ABA-safe stack, seqlock and triple buffer, with every memory order explained and verified under ThreadSanitizer.**
+**Header-only C++17 lock-free containers for real-time systems: SPSC ring, SPSC byte ring, MPMC queue, ABA-safe stack, seqlock and triple buffer, with every memory order explained and verified under ThreadSanitizer.**
 
 [![CI](https://github.com/bekirhankarakurt/lockfree-containers/actions/workflows/ci.yml/badge.svg)](https://github.com/bekirhankarakurt/lockfree-containers/actions/workflows/ci.yml)
 [![CodeQL](https://github.com/bekirhankarakurt/lockfree-containers/actions/workflows/codeql.yml/badge.svg)](https://github.com/bekirhankarakurt/lockfree-containers/actions/workflows/codeql.yml)
@@ -17,7 +17,7 @@
 ## Why
 
 - **Deterministic hand-off between threads.** Sensor, control, logging and telemetry threads exchange data without locks, priority inversion or heap allocation after start-up.
-- **Five primitives, one design language.** Queues for streams, a stack for buffer pools, a seqlock and a triple buffer for "latest value" state — all `try_*`, `noexcept` where possible, `[[nodiscard]]` everywhere.
+- **Six primitives, one design language.** Queues for streams, a stack for buffer pools, a seqlock and a triple buffer for "latest value" state — all `try_*`, `noexcept` where possible, `[[nodiscard]]` everywhere.
 - **Correctness you can audit.** Each `acquire`/`release` carries a comment naming the operation it pairs with. Tests include stress runs under TSan/ASan/UBSan and a linearizability checker for small concurrent histories.
 - **Measured, not claimed.** A self-contained benchmark compares every container against a `std::mutex` baseline (throughput, p50–p99.9 latency).
 - **Drop-in.** Header-only, no dependencies, `find_package(lfc)` or `add_subdirectory`.
@@ -94,6 +94,7 @@ All containers live in namespace `lfc`, are non-copyable and non-movable (they o
 | Container | Header | Threads | Progress | Main operations |
 |---|---|---|---|---|
 | `SpscRing<T>` | `lfc/spsc_ring.hpp` | 1 producer, 1 consumer | wait-free | `try_push`, `try_emplace`, `try_pop(T&)`, `try_pop() -> optional`, `try_push_n`, `try_pop_n`, `front`, `pop_front`, `size_approx`, `capacity` |
+| `SpscByteRing` | `lfc/spsc_byte_ring.hpp` | 1 producer, 1 consumer | wait-free | `try_reserve`, `commit`, `try_push`, `front`, `pop_front`, `size_approx`, `capacity`, `max_message_size` |
 | `MpmcQueue<T>` | `lfc/mpmc_queue.hpp` | any | lock-free | `try_push`, `try_emplace`, `try_pop(T&)`, `try_pop() -> optional`, `size_approx`, `capacity` |
 | `LockFreeStack<T>` | `lfc/lockfree_stack.hpp` | any | lock-free | `try_push`, `try_emplace`, `try_pop(T&)`, `try_pop() -> optional`, `empty_approx`, `capacity` |
 | `Seqlock<T>` | `lfc/seqlock.hpp` | 1 writer, N readers | writer wait-free, readers lock-free | `store`, `load`, `try_load -> optional`, `version` |
@@ -121,6 +122,29 @@ const std::size_t received = ring.try_pop_n(batch.begin(), 64);
 ```
 
 If an element operation throws mid-batch, the result is the same as for a loop of single operations: elements already transferred stay transferred, the failing element is not pushed (or stays at the front of the ring), and the exception propagates without leaks or double destruction. After a throwing `try_push_n`, the count is not returned; use a type with a nothrow copy or move if you need to know it.
+
+### Variable-length messages (`SpscByteRing`)
+
+`SpscByteRing` stores contiguous byte records of different sizes. The producer reserves a writable region, fills it, and commits; the consumer peeks the oldest record with `front()` and releases it with `pop_front()`. A record never wraps: if the unused tail is too small, commit publishes a skip marker and the record starts at offset 0. Payload pointers are 8-byte aligned. `max_message_size()` is the largest payload that fits in an empty ring at any offset.
+
+```cpp
+lfc::SpscByteRing log_bytes(64 * 1024);
+
+void log_hot(const void* record, std::size_t n) {          // producer thread
+    if (auto slot = log_bytes.try_reserve(n)) {           // false: does not fit
+        std::memcpy(slot.data, record, n);
+        log_bytes.commit(n);                              // shrink with commit(written)
+    }
+}
+void logger_drain() {                                     // consumer thread
+    while (auto msg = log_bytes.front()) {                // empty vs size-0 message
+        write_to_disk(msg.data, msg.size);
+        log_bytes.pop_front();
+    }
+}
+```
+
+A reservation that is never committed is discarded by the next `try_reserve` and is not visible to the consumer. `try_push(data, size)` is the copy-in convenience form of reserve / fill / commit.
 
 ### Blocking waits (`EventCount`)
 
@@ -271,6 +295,11 @@ Every atomic access uses the weakest order that is still correct; the "pairs wit
 | SpscRing | consumer stores `head+1` | release | producer's acquire load of `head` | consumer's read + destruction happen-before the slot is reused |
 | SpscRing | `try_push_n`/`try_pop_n` store `index+n` once | release | opposite side's acquire load | one store publishes (or frees) every slot of the batch |
 | SpscRing | own index load | relaxed | — | only the owning thread writes it |
+| SpscByteRing | producer stores `tail` on `commit` | release | consumer's acquire load of `tail` | header, payload and any skip marker happen-before the consumer reads them |
+| SpscByteRing | consumer stores `head` on `pop_front` or skip | release | producer's acquire load of `head` | consumer's reads happen-before those bytes are reused |
+| SpscByteRing | producer loads `head` when the cache looks full | acquire | consumer's release store of `head` | bytes counted as free have already been released |
+| SpscByteRing | consumer loads `tail` when the cache looks empty | acquire | producer's release store of `tail` | a published record is fully visible |
+| SpscByteRing | own index load | relaxed | — | only the owning thread writes it |
 | MpmcQueue | CAS on `enqueue_pos`/`dequeue_pos` | relaxed | — | only arbitrates who owns `pos`; data visibility rides on `seq` |
 | MpmcQueue | producer stores `seq = pos+1` | release | consumer's acquire load of `seq` | publishes the element |
 | MpmcQueue | consumer stores `seq = pos+cap` | release | next-lap producer's acquire load | old element destroyed before new construction |
@@ -341,6 +370,7 @@ cmake -S . -B build-asan -DLFC_SANITIZER=address && cmake --build build-asan -j 
 | Suite | What it checks |
 |---|---|
 | `spsc_ring`, `mpmc_queue`, `lockfree_stack`, `seqlock`, `triple_buffer` | Capacity rules, FIFO/LIFO order, full/empty, wrap-around, move-only types, exception safety, element lifetime (live-instance counting), multi-threaded stress with exactly-once delivery and per-producer ordering |
+| `spsc_byte_ring` | Empty/full, zero-length messages, max size at every offset, wrap/padding, shrink on commit, uncommitted reservation, 8-byte alignment, two-thread stress with random sizes verifying content and order |
 | `event_count` | Notification inside the re-check/sleep window, timeouts (zero, negative, maximum, under constant notification), throwing predicates, waking all waiters, blocking SPSC and MPMC transfers |
 | `linearizability` | Thousands of random 3-thread histories recorded with a logical clock and checked against a sequential model (Wing & Gong search with memoization), plus a negative test proving the checker rejects bad histories |
 | `benchmark_smoke`, `example_sensor_pipeline` | The benchmark and example run end-to-end |
@@ -364,7 +394,7 @@ Recent kernels use more ASLR entropy than the TSan runtime shipped with GCC 13 /
 Expected: the head cell's producer has claimed but not yet published its slot. Retry. See [Memory ordering](#memory-ordering).
 
 **Why is my capacity different from what I asked for?**
-`SpscRing` and `MpmcQueue` round up to a power of two (`MpmcQueue` minimum 2). `LockFreeStack` uses the exact value. Check `capacity()`.
+`SpscRing`, `SpscByteRing` and `MpmcQueue` round up to a power of two (`SpscByteRing` minimum 8 bytes, `MpmcQueue` minimum 2). `LockFreeStack` uses the exact value. Check `capacity()`.
 
 **Compile error: "T must be nothrow move constructible and assignable".**
 `MpmcQueue`/`LockFreeStack` require it; mark your move operations `noexcept` or store `std::unique_ptr<T>`.
@@ -373,7 +403,7 @@ Expected: the head cell's producer has claimed but not yet published its slot. R
 On Apple M-series (128-byte lines) or to defeat Intel's adjacent-line prefetcher, compile with `-DLFC_CACHE_LINE_SIZE=128`. Use the same value in every translation unit.
 
 **Is it safe in a hard real-time thread?**
-`SpscRing`, `TripleBuffer` and `Seqlock::store` are wait-free and allocation-free after construction. `MpmcQueue` and `LockFreeStack` are lock-free (system-wide progress, but an individual thread can retry under contention).
+`SpscRing`, `SpscByteRing`, `TripleBuffer` and `Seqlock::store` are wait-free and allocation-free after construction. `MpmcQueue` and `LockFreeStack` are lock-free (system-wide progress, but an individual thread can retry under contention).
 
 ## Project layout
 
@@ -382,6 +412,7 @@ lockfree-containers/
 ├── include/lfc/            # the library (header-only)
 │   ├── config.hpp          #   cache-line size, raw storage, backoff
 │   ├── spsc_ring.hpp       #   wait-free SPSC ring
+│   ├── spsc_byte_ring.hpp  #   wait-free SPSC ring of variable-length messages
 │   ├── mpmc_queue.hpp      #   Vyukov bounded MPMC queue
 │   ├── lockfree_stack.hpp  #   tagged-index Treiber stack + node pool
 │   ├── seqlock.hpp         #   single-writer seqlock
@@ -392,7 +423,7 @@ lockfree-containers/
 ├── tests/                  # dependency-free test harness, stress + linearizability tests
 │   └── package_consumer/   #   find_package smoke project used by CI
 ├── bench/                  # benchmark harness and mutex baselines
-├── examples/               # sensor_pipeline.cpp: all five containers together
+├── examples/               # sensor_pipeline.cpp: the original five containers together
 ├── cmake/                  # build options, package config template
 ├── docs/                   # Doxyfile, Pages landing page, demo.tape/demo.gif
 ├── scripts/                # coverage badge generator
@@ -402,6 +433,7 @@ lockfree-containers/
 ## Roadmap
 
 - [x] SPSC ring, MPMC queue, ABA-safe stack, seqlock, triple buffer
+- [x] SPSC byte ring for variable-length messages
 - [x] Stress, sanitizer and linearizability testing
 - [x] Benchmark harness with mutex baselines
 - [x] CMake package config, tagged releases, API docs and coverage on Pages

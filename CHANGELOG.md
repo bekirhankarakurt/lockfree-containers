@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `lfc::SpscByteRing` - wait-free SPSC ring for variable-length byte messages
+  with contiguous reserve/commit and zero-copy `front()`/`pop_front()`.
 - `SpscRing::try_push_n` and `SpscRing::try_pop_n` - batch operations with
   partial success and one release store per batch.
 - `lfc::EventCount` - optional blocking waits (`await`, `await_for`,
