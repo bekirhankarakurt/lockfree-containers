@@ -72,6 +72,7 @@ TEST_CASE("spsc_byte: capacity rounds up to power of two") {
     CHECK(a.capacity() == 8);
     CHECK(b.capacity() == 8);
     CHECK(c.capacity() == 64);
+    // cppcheck-suppress unusedScopedObject
     CHECK_THROWS_AS(SpscByteRing(0), std::invalid_argument);
 }
 
